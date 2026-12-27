@@ -3,14 +3,13 @@
 mod dynamic_selective_test;
 
 use super::*;
-use crate::Timer;
 use crate::algorithms::rl::{BernoulliParams, BernoulliPosterior, SlotAction, SlotFeedback, SlotMachine};
 use crate::utils::{DefaultDistributionSampler, ParallelismPolicy, parallel_collect, random_argmax};
+use crate::{IMPROVEMENT_WINDOW, Timer};
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Formatter;
 use std::hash::Hash;
-use std::iter::once;
 use std::sync::Arc;
 
 type SearchOperator<C, O, S> = Arc<dyn HeuristicSearchOperator<Context = C, Objective = O, Solution = S> + Send + Sync>;
@@ -29,7 +28,7 @@ impl<C, O, S> HeuristicSearchOperatorConfig<C, O, S> {
         Self { operator, name: name.into(), initial_weight, families: Vec::new() }
     }
 
-    /// Assigns families whose progress posteriors can weakly adjust related operators during selection.
+    /// Assigns families whose progress estimates guide related operators on best-known parents.
     pub fn with_families<I, T>(mut self, families: I) -> Self
     where
         I: IntoIterator<Item = T>,
@@ -53,9 +52,8 @@ impl<C, O, S> HeuristicSearchOperatorConfig<C, O, S> {
 /// A collection of search operators configured for dynamic selection.
 pub type HeuristicSearchOperators<C, O, S> = Vec<HeuristicSearchOperatorConfig<C, O, S>>;
 
-/// An experimental dynamic selective hyper heuristic which selects inner heuristics
-/// based on how they work during the search. The selection process is modeled using reinforcement
-/// learning techniques.
+/// Selects search operators by Thompson sampling. Operators learn separately on parents
+/// tied with the incumbent and on diverse parents.
 pub struct DynamicSelective<C, O, S>
 where
     C: HeuristicContext<Objective = O, Solution = S>,
@@ -156,7 +154,7 @@ struct SearchSlot<'a, C, O, S> {
     /// Learns whether an improved diverse parent is promoted past the incumbent.
     promotion: Option<BernoulliPosterior<DefaultDistributionSampler>>,
     name: String,
-    /// Other slots grouped by each configured operator family.
+    /// Related operators on best-known parents only.
     peer_groups: Vec<Vec<usize>>,
 }
 
@@ -195,9 +193,6 @@ const PRIOR_ALPHA_MAX: Float = 2.0;
 /// Weakly regularizes sparse pair estimates while keeping the selected operator's evidence dominant.
 const PEER_PROGRESS_WEIGHT: Float = 0.1;
 
-/// Restarts learned operator posteriors after this many generations without improvement.
-const STAGNATION_WINDOW: usize = 1000;
-
 /// Search state for Thompson sampling.
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub enum SearchState {
@@ -225,7 +220,7 @@ pub struct SearchFeedback<S> {
 
 impl<S> SlotFeedback for SearchFeedback<S> {
     fn is_success(&self) -> bool {
-        match &self.sample.transition.0 {
+        match self.sample.parent {
             SearchState::BestKnown => self.sample.is_new_best,
             SearchState::Diverse => self.sample.is_parent_improvement,
         }
@@ -262,7 +257,7 @@ where
         let is_new_best = context
             .best_known
             .is_some_and(|best_known| objective.total_order(&new_solution, best_known) == Ordering::Less);
-        let is_parent_improvement = match &context.from {
+        let is_parent_improvement = match context.parent {
             // A best-known parent ties the incumbent, while beating the incumbent from a diverse parent also
             // implies beating that parent. Only the remaining case needs another objective comparison.
             SearchState::BestKnown => is_new_best,
@@ -270,10 +265,7 @@ where
                 is_new_best || objective.total_order(&new_solution, context.solution) == Ordering::Less
             }
         };
-        let to = if is_new_best { SearchState::BestKnown } else { SearchState::Diverse };
-        let transition = (context.from, to);
-
-        let sample = SearchSample { duration, transition, is_parent_improvement, is_new_best };
+        let sample = SearchSample { duration, parent: context.parent, is_parent_improvement, is_new_best };
 
         SearchFeedback { sample, slot_idx: context.slot_idx, solution: Some(new_solution) }
     }
@@ -288,13 +280,13 @@ where
 {
     heuristic_ctx: &'a C,
     best_known: Option<&'a S>,
-    from: SearchState,
+    parent: SearchState,
     slot_idx: usize,
     solution: &'a S,
 }
 
 struct SearchAgent<'a, C, O, S> {
-    /// Separate learning contexts for different search phases (BestKnown vs Diverse).
+    /// Separate learning contexts for best-known and diverse parents, regardless of search phase.
     slot_machines: HashMap<SearchState, SearchSlots<'a, C, O, S>>,
     /// Tracks experimental operator statistics.
     tracker: HeuristicTracker,
@@ -318,50 +310,48 @@ where
         let count = search_operators.len() as Float;
         let avg_weight = if count > 0.0 && total_weight > f64::EPSILON { total_weight / count } else { 1.0 };
 
-        // Factory function to create slot configurations for each state.
-        // Uses domain knowledge (initial weights) as priors - important because:
-        // 1. We have many operators (cold start problem)
-        // 2. Limited search time may not be enough to learn from scratch
-        // 3. Weights encode expert knowledge about operator effectiveness
         let peer_groups = create_peer_groups(&search_operators);
-        let create_slots = |with_promotion: bool| {
-            search_operators
-                .iter()
-                .zip(peer_groups.iter())
-                .map(|(config, peer_groups)| {
-                    let prior_alpha = get_prior_alpha(config.initial_weight, avg_weight);
-                    SearchSlot {
-                        progress: SlotMachine::new(
-                            prior_alpha,
-                            SearchAction { operator: config.operator.clone() },
-                            DefaultDistributionSampler::new(environment.random.clone()),
-                        ),
-                        promotion: with_promotion.then(|| {
-                            BernoulliPosterior::new(1., DefaultDistributionSampler::new(environment.random.clone()))
-                        }),
-                        name: config.name.clone(),
-                        peer_groups: peer_groups.clone(),
-                    }
-                })
-                .collect::<Vec<_>>()
-        };
+        let sampler = DefaultDistributionSampler::new(environment.random.clone());
+        let (best_known, diverse) = search_operators
+            .into_iter()
+            .zip(peer_groups)
+            .map(|(config, peer_groups)| {
+                let prior = get_prior_alpha(config.initial_weight, avg_weight);
+                let progress = SlotMachine::new(prior, SearchAction { operator: config.operator }, sampler.clone());
+                let best_known =
+                    SearchSlot { progress: progress.clone(), promotion: None, name: config.name.clone(), peer_groups };
+                // Promotion is learned only from this operator's improvements. Borrowing progress
+                // from peers can make a parent-only improvement score lower than a miss.
+                let diverse = SearchSlot {
+                    progress,
+                    promotion: Some(BernoulliPosterior::new(1., sampler.clone())),
+                    name: config.name,
+                    peer_groups: Vec::new(),
+                };
 
-        // Initialize separate states with identical priors but independent learning.
-        let slot_machines = once((SearchState::BestKnown, create_slots(false)))
-            .chain(once((SearchState::Diverse, create_slots(true))))
-            .collect();
+                (best_known, diverse)
+            })
+            .unzip();
 
         Self {
-            slot_machines,
+            slot_machines: HashMap::from([(SearchState::BestKnown, best_known), (SearchState::Diverse, diverse)]),
             tracker: HeuristicTracker::new(environment.is_experimental),
             random: environment.random.clone(),
-            stagnation_reset_interval: STAGNATION_WINDOW,
-            next_stagnation_reset: STAGNATION_WINDOW,
+            stagnation_reset_interval: IMPROVEMENT_WINDOW,
+            next_stagnation_reset: IMPROVEMENT_WINDOW,
         }
     }
 
     fn reset_if_stagnant(&mut self, statistics: &HeuristicStatistics) {
-        if !should_reset(statistics, self.next_stagnation_reset) {
+        // Only population progress ends a plateau. The rolling window already accounts for the wait
+        // after the last improvement, including those from diversification and intensification.
+        if statistics.improvement_1000_ratio > 0. {
+            self.stagnation_reset_interval = IMPROVEMENT_WINDOW;
+            self.next_stagnation_reset = IMPROVEMENT_WINDOW;
+            return;
+        }
+
+        if statistics.generation < self.next_stagnation_reset {
             return;
         }
 
@@ -383,15 +373,13 @@ where
     }
 
     fn search_with_best(&self, heuristic_ctx: &C, solution: &S, best_known: Option<&S>) -> SearchFeedback<S> {
-        // Determine search context - critical for operator selection.
-        let from = if matches!(compare_to_best(heuristic_ctx.objective(), best_known, solution), Ordering::Equal) {
+        let parent = if compare_to_best(heuristic_ctx.objective(), best_known, solution) == Ordering::Equal {
             SearchState::BestKnown
         } else {
             SearchState::Diverse
         };
 
-        // Get contextually appropriate slot machines.
-        let slots = self.slot_machines.get(&from).expect("cannot get slot machines");
+        let slots = &self.slot_machines[&parent];
 
         let samples = slots.iter().enumerate().map(|(slot_idx, slot)| {
             let peer_progress = get_peer_progress(slots, slot_idx);
@@ -400,19 +388,12 @@ where
         let slot_idx = random_argmax(samples, self.random.as_ref()).unwrap_or(0);
         let slot_machine = &slots[slot_idx].progress;
 
-        // Execute with full context information.
-        slot_machine.play(SearchContext { heuristic_ctx, best_known, from, slot_idx, solution })
+        slot_machine.play(SearchContext { heuristic_ctx, best_known, parent, slot_idx, solution })
     }
 
     /// Updates the selected slot with the outcomes relevant to its parent state.
     pub fn update(&mut self, generation: usize, feedback: &SearchFeedback<S>) {
-        if feedback.sample.transition.1 == SearchState::BestKnown {
-            self.stagnation_reset_interval = STAGNATION_WINDOW;
-            self.next_stagnation_reset = generation.saturating_add(STAGNATION_WINDOW);
-        }
-
-        let from = &feedback.sample.transition.0;
-        let slots = self.slot_machines.get_mut(from).expect("cannot get slot machines");
+        let slots = self.slot_machines.get_mut(&feedback.sample.parent).expect("cannot get slot machines");
         let slot = &mut slots[feedback.slot_idx];
         slot.update(feedback);
 
@@ -462,12 +443,8 @@ where
     }
 }
 
-fn should_reset(statistics: &HeuristicStatistics, next_reset: usize) -> bool {
-    statistics.generation >= next_reset && statistics.improvement_1000_ratio == 0.
-}
-
 fn advance_stagnation_reset(generation: usize, interval: usize) -> (usize, usize) {
-    let interval = interval.saturating_add(STAGNATION_WINDOW);
+    let interval = interval.saturating_add(IMPROVEMENT_WINDOW);
     (interval, generation.saturating_add(interval))
 }
 
@@ -577,7 +554,7 @@ impl HeuristicTracker {
     pub fn observe_sample(&mut self, generation: usize, name: &str, sample: &SearchSample) {
         if self.telemetry_enabled() {
             self.last_generation = generation;
-            let state = &sample.transition.0;
+            let state = &sample.parent;
             if let Some(summary) = self.summaries.get_mut(state).and_then(|summaries| summaries.get_mut(name)) {
                 summary.observe(sample);
             } else {
@@ -641,7 +618,7 @@ impl HeuristicSummary {
 #[derive(Clone)]
 struct SearchSample {
     duration: usize,
-    transition: (SearchState, SearchState),
+    parent: SearchState,
     is_parent_improvement: bool,
     is_new_best: bool,
 }

@@ -7,21 +7,22 @@ use crate::population::Greedy;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+struct Noop;
+
+impl HeuristicSearchOperator for Noop {
+    type Context = VectorContext;
+    type Objective = VectorObjective;
+    type Solution = VectorSolution;
+
+    fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
+        solution.deep_copy()
+    }
+}
+
 #[test]
 fn can_run_intensify_operator_without_replacing_search() {
-    struct Noop;
     struct CountingIntensify {
         count: Arc<AtomicUsize>,
-    }
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
     }
 
     impl HeuristicIntensifyOperator for CountingIntensify {
@@ -63,18 +64,6 @@ fn can_apply_prior_policy() {
 
 #[test]
 fn can_group_related_operator_components() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
     let create = |name: &str, families: &[&str]| {
         HeuristicSearchOperatorConfig::new(Arc::new(Noop), name, 1.).with_families(families.iter().copied())
     };
@@ -102,19 +91,7 @@ fn can_weakly_blend_peer_progress() {
 }
 
 #[test]
-fn can_report_peer_adjusted_selection_mean_without_changing_own_posterior() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
+fn can_share_progress_only_for_best_known_parents() {
     let environment = Environment::default();
     let mut agent = SearchAgent::new(
         vec![
@@ -123,32 +100,10 @@ fn can_report_peer_adjusted_selection_mean_without_changing_own_posterior() {
         ],
         &environment,
     );
-    agent.update(
-        1,
-        &SearchFeedback {
-            sample: SearchSample {
-                duration: 1,
-                transition: (SearchState::BestKnown, SearchState::BestKnown),
-                is_parent_improvement: true,
-                is_new_best: true,
-            },
-            slot_idx: 1,
-            solution: None,
-        },
-    );
-    agent.update(
-        1,
-        &SearchFeedback {
-            sample: SearchSample {
-                duration: 1,
-                transition: (SearchState::Diverse, SearchState::BestKnown),
-                is_parent_improvement: true,
-                is_new_best: true,
-            },
-            slot_idx: 1,
-            solution: None,
-        },
-    );
+    for parent in [SearchState::BestKnown, SearchState::Diverse] {
+        let sample = SearchSample { duration: 1, parent, is_parent_improvement: true, is_new_best: true };
+        agent.update(1, &SearchFeedback { sample, slot_idx: 1, solution: None });
+    }
 
     let samples = agent.get_params();
     let find = |state| {
@@ -162,21 +117,99 @@ fn can_report_peer_adjusted_selection_mean_without_changing_own_posterior() {
 
     assert_eq!(best.progress_mean, 0.5);
     assert!((best.effective_mean - (0.5 * 0.9 + (2. / 3.) * 0.1)).abs() < Float::EPSILON);
+    assert_eq!(get_peer_progress(&agent.slot_machines[&SearchState::Diverse], 0), None);
     assert_eq!((diverse.progress_mean, diverse.promotion_mean), (0.5, 0.5));
-    assert!((diverse.effective_mean - (0.5 * 0.9 + (2. / 3.) * 0.1) * 0.5).abs() < Float::EPSILON);
+    assert_eq!(diverse.effective_mean, 0.5 * 0.5);
 }
 
-parameterized_test! {can_decide_when_to_reset, (generation, next_reset, improvement_ratio, expected), {
-    let statistics = HeuristicStatistics { generation, improvement_1000_ratio: improvement_ratio, ..Default::default() };
+#[test]
+fn can_credit_a_mixed_batch_to_the_original_parents() {
+    struct Improve;
 
-    assert_eq!(should_reset(&statistics, next_reset), expected);
-}}
+    impl HeuristicSearchOperator for Improve {
+        type Context = VectorContext;
+        type Objective = VectorObjective;
+        type Solution = VectorSolution;
 
-can_decide_when_to_reset! {
-    case_01: (1000, 1000, 0., true),
-    case_02: (999, 1000, 0., false),
-    case_03: (2000, 3000, 0., false),
-    case_04: (2000, 1000, 0.01, false),
+        fn search(&self, _: &VectorContext, solution: &VectorSolution) -> VectorSolution {
+            VectorSolution::new(vec![], solution.fitness().next().unwrap() - 1., vec![])
+        }
+    }
+
+    let objective = create_example_objective();
+    let environment = Arc::new(Environment { is_experimental: true, ..Environment::default() });
+    let best = VectorSolution::new(vec![], 1., vec![]);
+    let near = VectorSolution::new(vec![], 1.5, vec![]);
+    let far = VectorSolution::new(vec![], 3., vec![]);
+    let population = Box::new(Greedy::new(objective.clone(), 1, Some(best.deep_copy())));
+    let ctx = VectorContext::new(objective, population, TelemetryMode::None, environment.clone());
+    let mut heuristic =
+        DynamicSelective::new(vec![HeuristicSearchOperatorConfig::new(Arc::new(Improve), "improve", 1.)], &environment);
+
+    // Both diverse children improve their parents; only the nearer one beats the pre-batch incumbent.
+    heuristic.search_many(&ctx, vec![&best, &near, &far]);
+
+    let samples = heuristic.agent.get_params();
+    let best = samples.iter().find(|sample| sample.state == SearchState::BestKnown).unwrap();
+    let diverse = samples.iter().find(|sample| sample.state == SearchState::Diverse).unwrap();
+    assert_eq!((best.calls, best.incumbent_improvements), (1, 1));
+    assert_eq!((diverse.calls, diverse.parent_improvements, diverse.incumbent_improvements), (2, 2, 1));
+    assert_eq!((best.effective_mean, diverse.effective_mean), (2. / 3., 0.75 * 0.5));
+}
+
+#[test]
+fn can_improve_a_diverse_parent_without_scoring_below_a_miss() {
+    let operator = Arc::new(Noop);
+    let score_after = |is_parent_improvement, is_new_best| {
+        let mut agent = SearchAgent::<VectorContext, VectorObjective, VectorSolution>::new(
+            vec![
+                HeuristicSearchOperatorConfig::new(operator.clone(), "boosted", 6.).with_families(["family"]),
+                HeuristicSearchOperatorConfig::new(operator.clone(), "related", 1.).with_families(["family"]),
+                HeuristicSearchOperatorConfig::new(operator.clone(), "independent", 1.),
+            ],
+            &Environment::default(),
+        );
+        agent.update(
+            1,
+            &SearchFeedback {
+                sample: SearchSample { duration: 1, parent: SearchState::Diverse, is_parent_improvement, is_new_best },
+                slot_idx: 0,
+                solution: None,
+            },
+        );
+        agent
+            .get_params()
+            .into_iter()
+            .find(|sample| sample.state == SearchState::Diverse && sample.name == "boosted")
+            .unwrap()
+            .effective_mean
+    };
+
+    // At the maximum prior, the two outcomes give equal joint probability: 3/4 × 1/3 and 2/4 × 1/2.
+    assert_eq!(score_after(false, false), 0.25);
+    assert_eq!(score_after(true, false), 0.25);
+    assert_eq!(score_after(true, true), 0.5);
+}
+
+#[test]
+fn can_rearm_resets_after_population_progress() {
+    let mut agent = SearchAgent::<VectorContext, VectorObjective, VectorSolution>::new(vec![], &Environment::default());
+    let mut observe = |generation, improvement_1000_ratio| {
+        agent.reset_if_stagnant(&HeuristicStatistics { generation, improvement_1000_ratio, ..Default::default() });
+        agent.next_stagnation_reset
+    };
+
+    assert_eq!(observe(999, 0.), 1000);
+    assert_eq!(observe(1000, 0.), 3000);
+    assert_eq!(observe(2000, 0.), 3000);
+    assert_eq!(observe(3000, 0.), 6000);
+    assert_eq!(observe(6000, 0.), 10000);
+
+    // A secondary search improved the population without sending feedback to the agent.
+    observe(6100, 0.001);
+    observe(7099, 0.001);
+    assert_eq!(observe(7100, 0.), 9100);
+    assert_eq!(observe(9100, 0.), 12100);
 }
 
 parameterized_test! {can_advance_stagnation_reset, (generation, interval, expected), {
@@ -191,42 +224,23 @@ can_advance_stagnation_reset! {
 
 #[test]
 fn can_reset_both_search_states_during_stagnation() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
     let environment = Environment::default();
     let mut heuristic = DynamicSelective::<VectorContext, VectorObjective, VectorSolution>::new(
         vec![HeuristicSearchOperatorConfig::new(Arc::new(Noop), "noop", 1.)],
         &environment,
     );
-    let feedback = SearchFeedback {
-        sample: SearchSample {
-            duration: 1,
-            transition: (SearchState::BestKnown, SearchState::Diverse),
-            is_parent_improvement: false,
-            is_new_best: false,
-        },
+    // A strict primary win can be too small to count as population progress. Credit it without delaying the reset.
+    let feedback = |parent, is_new_best| SearchFeedback {
+        sample: SearchSample { duration: 1, parent, is_parent_improvement: true, is_new_best },
         slot_idx: 0,
         solution: None,
     };
-    heuristic.agent.slot_machines.values_mut().for_each(|slots| slots[0].progress.update(&feedback));
-    heuristic.agent.slot_machines.get_mut(&SearchState::Diverse).expect("missing diverse slots")[0]
-        .promotion
-        .as_mut()
-        .expect("missing promotion posterior")
-        .update(false);
+    heuristic.agent.update(999, &feedback(SearchState::BestKnown, true));
+    heuristic.agent.update(999, &feedback(SearchState::Diverse, false));
+    assert_eq!(heuristic.agent.slot_machines[&SearchState::BestKnown][0].progress.get_params().alpha, 2.);
 
     heuristic.agent.reset_if_stagnant(&HeuristicStatistics {
-        generation: STAGNATION_WINDOW,
+        generation: IMPROVEMENT_WINDOW,
         improvement_1000_ratio: 0.,
         ..Default::default()
     });
@@ -250,18 +264,6 @@ fn can_avoid_zero_duration_in_telemetry() {
 
 #[test]
 fn can_treat_noop_as_unsuccessful_through_search_action() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
     let heuristic_ctx = create_heuristic_context_with_solutions(vec![vec![0.0, 0.0]]);
     let solution = VectorSolution::new(vec![0.0, 0.0], 1.0, vec![0.0, 0.0]);
     let action = SearchAction { operator: Arc::new(Noop) };
@@ -269,7 +271,7 @@ fn can_treat_noop_as_unsuccessful_through_search_action() {
     let feedback = action.take(SearchContext {
         heuristic_ctx: &heuristic_ctx,
         best_known,
-        from: SearchState::BestKnown,
+        parent: SearchState::BestKnown,
         slot_idx: 0,
         solution: &solution,
     });
@@ -281,28 +283,11 @@ fn can_treat_noop_as_unsuccessful_through_search_action() {
 
 #[test]
 fn can_learn_diverse_progress_and_promotion_separately() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
     let environment = Environment::default();
     let mut agent =
         SearchAgent::new(vec![HeuristicSearchOperatorConfig::new(Arc::new(Noop), "noop", 1.)], &environment);
     let create_feedback = |is_parent_improvement, is_new_best| SearchFeedback {
-        sample: SearchSample {
-            duration: 1,
-            transition: (SearchState::Diverse, if is_new_best { SearchState::BestKnown } else { SearchState::Diverse }),
-            is_parent_improvement,
-            is_new_best,
-        },
+        sample: SearchSample { duration: 1, parent: SearchState::Diverse, is_parent_improvement, is_new_best },
         slot_idx: 0,
         solution: None,
     };
@@ -340,18 +325,6 @@ fn can_compute_product_variance() {
 
 #[test]
 fn can_display_heuristic_info() {
-    struct Noop;
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
-    }
-
     let is_experimental = true;
     let environment = Environment { is_experimental, ..Environment::default() };
     let mut heuristic = DynamicSelective::<VectorContext, VectorObjective, VectorSolution>::new(
@@ -386,19 +359,14 @@ fn can_track_exact_state_specific_summary() {
     tracker.observe_sample(
         1,
         "operator",
-        &SearchSample {
-            duration: 10,
-            transition: (SearchState::BestKnown, SearchState::BestKnown),
-            is_parent_improvement: true,
-            is_new_best: true,
-        },
+        &SearchSample { duration: 10, parent: SearchState::BestKnown, is_parent_improvement: true, is_new_best: true },
     );
     tracker.observe_sample(
         2,
         "operator",
         &SearchSample {
             duration: 20,
-            transition: (SearchState::BestKnown, SearchState::Diverse),
+            parent: SearchState::BestKnown,
             is_parent_improvement: false,
             is_new_best: false,
         },
@@ -406,12 +374,7 @@ fn can_track_exact_state_specific_summary() {
     tracker.observe_sample(
         2,
         "operator",
-        &SearchSample {
-            duration: 30,
-            transition: (SearchState::Diverse, SearchState::BestKnown),
-            is_parent_improvement: true,
-            is_new_best: true,
-        },
+        &SearchSample { duration: 30, parent: SearchState::Diverse, is_parent_improvement: true, is_new_best: true },
     );
 
     let best = tracker.get_summary(&SearchState::BestKnown, "operator");

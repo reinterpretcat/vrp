@@ -7,7 +7,7 @@ mod telemetry_test;
 use crate::algorithms::math::relative_distance;
 use crate::prelude::*;
 use crate::utils::Timer;
-use crate::{DynHeuristicPopulation, RemedianUsize};
+use crate::{DynHeuristicPopulation, IMPROVEMENT_WINDOW, RemedianUsize};
 use std::marker::PhantomData;
 
 /// Encapsulates different measurements regarding algorithm evaluation.
@@ -112,7 +112,7 @@ where
             metrics: TelemetryMetrics { duration: 0, generations: 0, speed: 0.0, evolution: vec![] },
             mode,
             statistics: Default::default(),
-            improvement_tracker: ImprovementTracker::new(1000),
+            improvement_tracker: ImprovementTracker::new(IMPROVEMENT_WINDOW),
             speed_tracker: SpeedTracker::default(),
             next_generation: None,
             _marker: Default::default(),

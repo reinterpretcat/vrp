@@ -146,8 +146,7 @@ where
             initial_data,
             config.hit_memory_size,
             &storage_factory(data_size),
-            // apply small noise to initial weights
-            Noise::new_with_ratio(1., (0.99, 1.), random.clone()),
+            random.as_ref(),
         )?;
         if config.has_initial_error {
             nodes.values_mut().for_each(|node| node.error = growing_threshold);
@@ -480,7 +479,7 @@ where
         data: Vec<I>,
         hit_memory_size: usize,
         storage_factory: &F,
-        noise: Noise,
+        random: &dyn Random,
     ) -> GenericResult<(NodeHashMap<I, S>, MinMaxWeights)> {
         // sample size is 10% of data, bounded between 4-16 nodes
         let sample_size = (data.len() as f64 * 0.1).ceil() as usize;
@@ -492,7 +491,7 @@ where
         data.iter().for_each(|i| min_max.update(i.weights()));
 
         let unique_sample_size = sample_size.min(data.len());
-        let unique_node_indices = Self::select_initial_samples(&data, unique_sample_size, &min_max, noise.random())
+        let unique_node_indices = Self::select_initial_samples(&data, unique_sample_size, &min_max, random)
             .ok_or_else(|| GenericError::from("cannot select initial samples"))?;
         // Keep the four-node minimum required by the learning-rate schedule when fewer distinct inputs are available.
         let initial_node_indices =
@@ -529,12 +528,11 @@ where
             }
         }
 
-        // first pass: create nodes using assignments without data yet (as it is not cloneable and we need to keep indices valid)
+        // Start at the selected inputs. Even small noise would give a constant feature a range during normalization.
         let mut nodes = NodeHashMap::default();
         for (&coord, indices) in node_assignments.iter() {
-            let init_idx = indices[0];
-            let weights: Vec<Float> = data[init_idx].weights().iter().map(|&v| noise.generate(v)).collect();
-            let node = Node::new(coord, &weights, 0., hit_memory_size, storage_factory.eval(context));
+            let weights = data[indices[0]].weights();
+            let node = Node::new(coord, weights, 0., hit_memory_size, storage_factory.eval(context));
 
             nodes.insert(coord, node);
         }

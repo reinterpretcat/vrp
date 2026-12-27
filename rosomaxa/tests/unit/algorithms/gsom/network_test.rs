@@ -125,6 +125,21 @@ fn can_use_initial_error_parameter() {
 }
 
 #[test]
+fn can_preserve_constant_features_until_new_inputs_vary() {
+    let data = (1..=4).map(|x| Data::new(x as Float, 44., 0.)).collect();
+    let mut network = NetworkType::new(&(), data, create_config(2), Arc::new(IdentityRandom), |_| DataStorageFactory)
+        .expect("cannot create network");
+
+    assert!(network.iter_nodes().all(|node| node.weights[1..] == [44., 0.]));
+    assert_eq!(&network.min_max_weights.min[1..], &[44., 0.]);
+    assert_eq!(&network.min_max_weights.max[1..], &[44., 0.]);
+
+    network.store_batch(&(), vec![Data::new(1., 43., 1.)], 1);
+    assert!(network.distance(&[1., 44., 0.], &[1., 43., 0.]) > 0.);
+    assert!(network.distance(&[1., 44., 0.], &[1., 44., 1.]) > 0.);
+}
+
+#[test]
 fn can_create_network_from_less_than_four_inputs() {
     for data_size in 1..4 {
         let initial_data = (1..=data_size).map(|value| Data::new(value as Float, 1., 1.)).collect::<Vec<_>>();
@@ -370,10 +385,10 @@ fn can_create_initial_nodes() {
     let hit_memory_size = 5;
     let storage_factory = DataStorageFactory;
     let random = create_test_random();
-    let noise = Noise::new_with_ratio(1.0, (1., 1.), random);
 
     let (nodes, min_max_weights) =
-        NetworkType::create_initial_nodes(&context, data.clone(), hit_memory_size, &storage_factory, noise).unwrap();
+        NetworkType::create_initial_nodes(&context, data.clone(), hit_memory_size, &storage_factory, random.as_ref())
+            .unwrap();
 
     // Verify nodes
     assert!(nodes.len() >= 4);
@@ -390,6 +405,7 @@ fn can_create_initial_nodes() {
     // Verify node properties
     for node in nodes.values() {
         assert_eq!(node.weights.len(), 3, "weight dimension");
+        assert_eq!(node.weights, node.storage.data[0].weights());
         assert!(node.storage.size() <= hit_memory_size, "storage size");
 
         // Check coordinate bounds based on grid size
@@ -504,10 +520,11 @@ fn can_create_network_with_spiral_distribution() {
 fn can_create_initial_nodes_uniform_distribution() {
     let size = 4;
     let data = create_3d_data_grid(size, 1.0); // 8 points
-    let noise = Noise::new_with_ratio(0., (1., 1.), create_test_random());
+    let random = create_test_random();
 
-    let (nodes, min_max) = NetworkType::create_initial_nodes(&(), data.clone(), 5, &DataStorageFactory, noise)
-        .expect("Failed to create initial nodes");
+    let (nodes, min_max) =
+        NetworkType::create_initial_nodes(&(), data.clone(), 5, &DataStorageFactory, random.as_ref())
+            .expect("Failed to create initial nodes");
 
     // Verify min-max bounds
     assert_eq!(min_max.min.len(), 3);
@@ -542,10 +559,10 @@ fn can_create_initial_nodes_with_outliers() {
         Data::new(x, x * x, x * x * x)
     }));
 
-    let noise = Noise::new_with_ratio(0., (1., 1.), create_test_random());
+    let random = create_test_random();
 
     let (nodes, min_max) =
-        NetworkType::create_initial_nodes(&(), data.clone(), 10, &DataStorageFactory, noise).unwrap();
+        NetworkType::create_initial_nodes(&(), data.clone(), 10, &DataStorageFactory, random.as_ref()).unwrap();
 
     assert!(min_max.iter().all(|(min, max)| min < max));
     assert!(nodes.values().all(|node| !node.storage.data.is_empty()));

@@ -113,6 +113,9 @@ pub trait HeuristicContext: Send + Sync {
     fn on_result(self) -> HeuristicResult<Self::Objective, Self::Solution>;
 }
 
+/// Number of generations covered by the recent improvement ratio.
+pub(crate) const IMPROVEMENT_WINDOW: usize = 1000;
+
 /// A refinement statistics to track evolution progress.
 #[derive(Clone)]
 pub struct HeuristicStatistics {

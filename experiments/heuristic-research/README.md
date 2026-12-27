@@ -33,8 +33,10 @@ the actual checkpoint or checkpoint interval used.
 An operator success means that its child strictly improved the common pre-batch incumbent according to the configured
 objective order. Multiple parallel children can therefore be successful in one generation; the statistic measures the
 feedback learned by Thompson sampling, not the number of incumbent replacements accepted into the population. The
-posterior chart shows the learned success-probability estimate, while duration remains diagnostic and is not part of
-the solution reward. The posterior mean includes expert prior evidence, bounded recent evidence, and stagnation resets;
+posterior chart shows the mean selection score. For best-known parents, related ruin/recreate pairs blend 90% of
+their own draw with 10% of their peers' mean. For diverse parents, an operator uses its own probability of improving
+the parent times its own probability of beating the incumbent given that improvement. Duration is diagnostic only.
+The posterior mean includes expert prior evidence, bounded recent evidence, and stagnation resets;
 it can therefore differ from the empirical success rate for the selected interval. Thompson sampling draws from the
 posterior distribution rather than always choosing its largest mean, so uncertainty continues to influence allocation.
 
