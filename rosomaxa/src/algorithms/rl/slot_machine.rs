@@ -58,10 +58,11 @@ where
     pub fn update(&mut self, is_success: bool) {
         let success = if is_success { 1. } else { 0. };
 
-        if self.alpha + self.beta >= MAX_EVIDENCE {
+        let total = self.alpha + self.beta + 1.;
+        if total > MAX_EVIDENCE {
             // Discount the posterior after reaching the evidence cap. This bounds how much old evidence
             // a changed success rate has to overcome.
-            let scale = MAX_EVIDENCE / (self.alpha + self.beta + 1.);
+            let scale = MAX_EVIDENCE / total;
             self.alpha = (self.alpha + success) * scale;
             self.beta = MAX_EVIDENCE - self.alpha;
         } else {

@@ -48,6 +48,65 @@ fn can_use_exchange_inter_route_best_operator_impl(
 }
 
 #[test]
+fn ranks_exchange_by_change_in_cost_in_both_reduction_paths() {
+    use crate::construction::features::TransportFeatureBuilder;
+    use crate::helpers::models::domain::TestGoalContextBuilder;
+    use crate::helpers::models::problem::TestSingleBuilder;
+
+    for route_count in [3, ROUTE_REMOVAL_REUSE_THRESHOLD + 1] {
+        // Line distances from depot 0. Only the second job on each of the first three routes can move.
+        let mut points = vec![0_i32, 10, 5, -10, 1, -10, 12];
+        points.resize(2 * route_count + 1, 0);
+        let (mut problem, mut solution) = generate_matrix_routes(
+            2,
+            route_count,
+            false,
+            |_, _, _| TestGoalContextBuilder::default().build(),
+            |id, idx| TestSingleBuilder::default().id(id).location(idx.map(|i| i + 1)).build_shared(),
+            |vehicle| vehicle,
+            |_| {
+                let data =
+                    points.iter().flat_map(|x| points.iter().map(move |y| x.abs_diff(*y) as Float)).collect::<Vec<_>>();
+                (data.clone(), data)
+            },
+        );
+        let distance = TransportFeatureBuilder::new("distance")
+            .set_transport_cost(problem.transport.clone())
+            .build_minimize_distance()
+            .unwrap();
+        problem.goal = Arc::new(TestGoalContextBuilder::empty().add_feature(distance).build());
+        for route in &mut solution.routes {
+            for index in 1..=2 {
+                route.tour.get_mut(index).unwrap().place.location += 1;
+            }
+        }
+        let random = FakeRandom::new([0, 2].into_iter().chain([16; 64]).collect(), vec![1.; 1024]);
+        let mut ctx = InsertionContext::new_from_solution(
+            Arc::new(problem),
+            (solution, None),
+            create_test_environment_with_random(Arc::new(random)),
+        );
+        for (idx, route) in ctx.solution.routes.iter().enumerate() {
+            ctx.solution.locked.extend(
+                route
+                    .route()
+                    .tour
+                    .all_activities()
+                    .skip(1)
+                    .take(if idx < 3 { 1 } else { 2 })
+                    .filter_map(Activity::retrieve_job),
+            );
+        }
+        let cost = |ctx: &InsertionContext| ctx.problem.goal.fitness(ctx).next().unwrap();
+        assert_eq!(cost(&ctx), 86.);
+        let candidate = ExchangeInterRouteBest::new(0., 0., 0.)
+            .explore(&create_default_refinement_ctx(ctx.problem.clone()), &ctx)
+            .unwrap();
+        assert_eq!(cost(&candidate), 76., "route count {route_count}");
+    }
+}
+
+#[test]
 fn can_skip_locked_seed_job() {
     let ints = [0, 1].into_iter().chain([16; 1024]).collect();
     let reals = vec![1.; 1024];

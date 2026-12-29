@@ -80,6 +80,18 @@ fn create_default_insertion_ctx(demands: &[i32]) -> InsertionContext {
 }
 
 #[test]
+fn can_finish_on_last_insertion_attempt() {
+    let ctx = create_default_insertion_ctx(&[1; 6]);
+    assert!(eliminate_route(&ctx, 2, 0).is_none());
+
+    let result = eliminate_route(&ctx, 2, 1).unwrap();
+    assert_eq!(result.solution.routes.len(), 2);
+    assert!(result.solution.required.is_empty());
+    assert!(result.solution.unassigned.is_empty());
+    assert_eq!(get_customer_ids_from_routes(&result).iter().map(Vec::len).sum::<usize>(), 6);
+}
+
+#[test]
 fn can_eliminate_route_using_single_job_ejection() {
     // Both remaining routes have only three units of spare capacity, so c4 cannot be inserted
     // directly. Ejecting c1 makes room for c4 and c1 can then be inserted into the other route.
@@ -179,6 +191,8 @@ fn reinserts_unassigned_job_activated_by_route_removal() {
     insertion_ctx.solution.ignored.push(conditional.clone());
     let refinement_ctx = create_default_refinement_ctx(insertion_ctx.problem.clone());
 
+    // One insertion is not enough when removing the route also activates the conditional job.
+    assert!(eliminate_route(&insertion_ctx, 2, 1).is_none());
     let result = GuidedEjectionSearch::new().search(&refinement_ctx, &insertion_ctx);
 
     assert_eq!(result.solution.routes.len(), 2);

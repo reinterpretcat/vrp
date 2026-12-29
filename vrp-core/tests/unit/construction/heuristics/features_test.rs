@@ -10,16 +10,21 @@ use crate::models::problem::{TransportCost, TravelTime};
 use crate::models::solution::Route;
 use rosomaxa::prelude::Float;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-struct TimeDependentDistance;
+#[derive(Default)]
+struct TestDistance {
+    approximate_calls: AtomicUsize,
+}
 
-impl TransportCost for TimeDependentDistance {
+impl TransportCost for TestDistance {
     fn duration_approx(&self, _: &Profile, _: Location, _: Location) -> Duration {
         0.
     }
 
-    fn distance_approx(&self, _: &Profile, _: Location, _: Location) -> Distance {
-        0.
+    fn distance_approx(&self, _: &Profile, from: Location, to: Location) -> Distance {
+        self.approximate_calls.fetch_add(1, Ordering::Relaxed);
+        from.abs_diff(to) as Distance
     }
 
     fn duration(&self, _: &Route, _: Location, _: Location, _: TravelTime) -> Duration {
@@ -52,7 +57,16 @@ fn can_group_routes_by_proximity() {
     let mut insertion_ctx = TestInsertionContextBuilder::default().with_routes(routes).build();
     insertion_ctx.environment = create_test_environment_with_random(Arc::new(FakeRandom::new(vec![], vec![0.; 12])));
 
+    let transport = Arc::new(TestDistance::default());
+    Arc::get_mut(&mut insertion_ctx.problem).unwrap().transport = transport.clone();
+
     let result = group_routes_by_proximity(&insertion_ctx);
+    assert_eq!(transport.approximate_calls.swap(0, Ordering::Relaxed), 3 * 2 * 4 * 4);
+
+    insertion_ctx.environment = create_test_environment_with_random(Arc::new(FakeRandom::new(vec![], vec![0.; 12])));
+    let neighbors = RouteProximity::new(&insertion_ctx).neighbors(1);
+    assert_eq!(transport.approximate_calls.load(Ordering::Relaxed), 2 * 4 * 4);
+    assert_eq!(neighbors, result[1]);
 
     assert_eq!(result, vec![vec![1, 2], vec![0, 2], vec![1, 0]]);
 }
@@ -109,7 +123,7 @@ fn uses_actual_departure_time_for_last_route_leg() {
     route.tour.get_mut(end_idx).unwrap().schedule = Schedule::new(100., 100.);
     let route = RouteContextBuilder::default().with_route(route).build();
     let mut insertion_ctx = TestInsertionContextBuilder::default().with_routes(vec![route]).build();
-    Arc::get_mut(&mut insertion_ctx.problem).unwrap().transport = Arc::new(TimeDependentDistance);
+    Arc::get_mut(&mut insertion_ctx.problem).unwrap().transport = Arc::new(TestDistance::default());
 
     let features = Vec::from(get_rosomaxa_solution_features(&insertion_ctx));
 

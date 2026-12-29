@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "../../../../tests/unit/solver/search/recreate/recreate_with_skip_best_test.rs"]
+mod recreate_with_skip_best_test;
+
 use crate::construction::heuristics::*;
 use crate::construction::heuristics::{InsertionContext, InsertionResult};
 use crate::models::problem::Job;
@@ -61,7 +65,7 @@ impl InsertionEvaluator for SkipBestInsertionEvaluator {
         let skip_index = insertion_ctx.environment.random.uniform_int(self.min as i32, self.max as i32);
 
         // NOTE no need to proceed with skip, fallback to more performant reducer
-        if skip_index == 1 || jobs.len() == 1 || routes.is_empty() {
+        if skip_index == 1 || jobs.len() <= 1 || routes.is_empty() {
             return self.fallback_evaluator.evaluate_all(insertion_ctx, jobs, routes, leg_selection, result_selector);
         }
 
@@ -81,15 +85,11 @@ impl InsertionEvaluator for SkipBestInsertionEvaluator {
             (
                 InsertionResult::Failure(InsertionFailure { constraint: left, .. }),
                 InsertionResult::Failure(InsertionFailure { constraint: right, .. }),
-            ) => match (left.is_unknown(), right.is_unknown()) {
-                (true, _) => Greater,
-                (_, true) => Less,
-                _ => Equal,
-            },
+            ) => left.is_unknown().cmp(&right.is_unknown()),
         });
 
-        let skip_index = skip_index.min(results.len() as i32) as usize - 1;
-
-        results.drain(skip_index..=skip_index).next().unwrap_or_else(|| panic!("Unexpected insertion results length"))
+        // A failure would mark the remaining jobs unassignable. Only return one if all insertions failed.
+        let feasible = results.partition_point(|result| result.as_success().is_some());
+        results.swap_remove((skip_index as usize).min(feasible).saturating_sub(1))
     }
 }

@@ -302,9 +302,7 @@ fn exchange_tails(insertion_ctx: &InsertionContext, exchange: TailExchange) -> O
 
     insert_tail(&mut candidate, exchange.first_route_idx, exchange.second_tail)?;
     insert_tail(&mut candidate, exchange.second_route_idx, exchange.first_tail)?;
-    candidate.problem.goal.accept_solution_state(&mut candidate.solution);
-
-    Some(candidate)
+    super::finish_local_move(candidate)
 }
 
 fn remove_tail(insertion_ctx: &mut InsertionContext, route_idx: usize, jobs: &[Job]) -> Option<()> {

@@ -30,6 +30,11 @@ pub trait Storage: Display + Send + Sync {
     /// Adds an input to the storage.
     fn add(&mut self, input: Self::Item);
 
+    /// Admits all inputs reassigned to this node during a smoothing pass.
+    fn add_batch(&mut self, inputs: Vec<Self::Item>) {
+        inputs.into_iter().for_each(|input| self.add(input));
+    }
+
     /// Returns iterator over all data.
     fn iter(&self) -> Box<dyn Iterator<Item = &'_ Self::Item> + '_>;
 

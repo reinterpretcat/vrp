@@ -200,7 +200,8 @@ fn eliminate_route(original: &InsertionContext, source_idx: usize, max_attempts:
     // keeps the quadratic neighborhood bounded without reducing the depth of single-job chains.
     let mut ejection_budget = EjectionEvaluationBudget::new(max_attempts);
 
-    for _ in 0..max_attempts {
+    let mut remaining = max_attempts;
+    loop {
         if candidate.environment.quota.as_ref().is_some_and(|quota| quota.is_reached()) {
             return None;
         }
@@ -220,6 +221,8 @@ fn eliminate_route(original: &InsertionContext, source_idx: usize, max_attempts:
             }
         }
 
+        // The last attempt can empty the pool, so check the budget only when another job needs work.
+        remaining = remaining.checked_sub(1)?;
         let job = pool.pop().unwrap();
         *insertion_attempts.entry(job.clone()).or_default() += 1;
         // Prefer repairing the pool without disturbing another route.
@@ -258,8 +261,6 @@ fn eliminate_route(original: &InsertionContext, source_idx: usize, max_attempts:
             }
         }
     }
-
-    None
 }
 
 fn add_unassigned(solution: &SolutionContext, pool: &mut Vec<Job>) {

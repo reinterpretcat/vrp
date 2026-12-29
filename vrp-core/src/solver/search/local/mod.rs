@@ -47,6 +47,17 @@ pub trait LocalOperator: Send + Sync {
     -> Option<InsertionContext>;
 }
 
+/// Refresh the completed move before comparing it. A changed schedule can activate conditional jobs
+/// which must count as unassigned if the move did not insert them.
+fn finish_local_move(mut candidate: InsertionContext) -> Option<InsertionContext> {
+    candidate.problem.goal.accept_solution_state(&mut candidate.solution);
+    if !candidate.solution.required.is_empty() {
+        finalize_insertion_ctx(&mut candidate);
+    }
+
+    candidate.solution.required.is_empty().then_some(candidate)
+}
+
 fn get_path_cost<'a>(
     insertion_ctx: &InsertionContext,
     route: &Route,

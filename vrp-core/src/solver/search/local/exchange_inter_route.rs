@@ -45,6 +45,7 @@ impl LocalOperator for ExchangeInterRouteBest {
                 self.noise_range,
                 insertion_ctx.environment.random.clone(),
             ),
+            self.noise_probability == 0.,
             Box::new(|_| true),
             Box::new(|_| true),
         )
@@ -70,6 +71,7 @@ impl LocalOperator for ExchangeInterRouteRandom {
         find_best_insertion_pair(
             insertion_ctx,
             Noise::new_with_addition(self.noise_probability, self.noise_range, random.clone()),
+            false,
             {
                 let random = random.clone();
                 Box::new(move |_idx| random.is_head_not_tails())
@@ -85,6 +87,7 @@ impl LocalOperator for ExchangeInterRouteRandom {
 type InsertionSuccessPair = ((InsertionSuccess, Option<RouteContext>), (InsertionSuccess, Option<RouteContext>));
 
 struct ExchangeCandidate {
+    cost: InsertionCost,
     seed_success: InsertionSuccess,
     test_success: InsertionSuccess,
     test_route_idx: usize,
@@ -138,6 +141,7 @@ const ROUTE_REMOVAL_REUSE_THRESHOLD: usize = 16;
 fn find_best_insertion_pair(
     insertion_ctx: &InsertionContext,
     noise: Noise,
+    rank_by_delta: bool,
     filter_route_indices: Box<dyn Fn(usize) -> bool + Send + Sync>,
     filter_jobs_indices: Box<dyn Fn(usize) -> bool + Send + Sync>,
 ) -> Option<InsertionContext> {
@@ -162,17 +166,41 @@ fn find_best_insertion_pair(
             .iter()
             .enumerate()
             .filter(|(idx, _)| *idx != seed_route_idx && filter_route_indices(*idx));
-        let evaluate = |test_route_idx: usize, test_route: &RouteContext, test_job: &Job| {
-            evaluate_exchange_candidate(
-                &new_insertion_ctx,
-                seed_route,
-                &seed_job,
-                test_route_idx,
-                test_route,
-                test_job,
-                &leg_selection,
-                &result_selector,
-            )
+        // A multi-job removal may span several legs. Keep the original ranking for mixed neighborhoods
+        // rather than comparing single-activity deltas with unadjusted insertion costs.
+        let rank_by_delta = rank_by_delta
+            && insertion_ctx.solution.routes.iter().all(|route| {
+                let tour = &route.route().tour;
+                tour.job_activity_count() == tour.job_count()
+            });
+        let evaluate = |test_route_idx: usize, test_job: &Job, cursor: Option<&mut RouteRemovalCursor>| {
+            let seed_success =
+                test_job_insertion(&new_insertion_ctx, seed_route, test_job, &leg_selection, &result_selector)?;
+            let original = &new_insertion_ctx.solution.routes[test_route_idx];
+            let owned;
+            let shortened = match cursor {
+                Some(cursor) => {
+                    owned = None;
+                    cursor.remove(&new_insertion_ctx.problem.goal, test_job)?
+                }
+                None => {
+                    let mut route = original.deep_copy();
+                    if !route.route_mut().tour.remove(test_job) {
+                        return None;
+                    }
+                    new_insertion_ctx.problem.goal.accept_route_state(&mut route);
+                    owned = Some(route);
+                    owned.as_ref()?
+                }
+            };
+            let test_success =
+                test_job_insertion(&new_insertion_ctx, shortened, &seed_job, &leg_selection, &result_selector)?;
+            let mut cost = &seed_success.cost + &test_success.cost;
+            if rank_by_delta {
+                // The seed removal is common to all candidates, but each partner saves a different amount.
+                cost = cost - original_insertion_cost(&new_insertion_ctx, original, shortened, test_job)?;
+            }
+            Some(ExchangeCandidate { cost, seed_success, test_success, test_route_idx, test_route: owned })
         };
         let insertion_pair = if new_insertion_ctx.solution.routes.len() <= ROUTE_REMOVAL_REUSE_THRESHOLD {
             routes.fold(Option::<ExchangeCandidate>::None, |acc, (test_route_idx, test_route)| {
@@ -185,7 +213,7 @@ fn find_best_insertion_pair(
                     .collect::<Vec<_>>();
                 let result = map_reduce(
                     test_jobs.as_slice(),
-                    |(_, test_job)| evaluate(test_route_idx, test_route, test_job),
+                    |(_, test_job)| evaluate(test_route_idx, test_job, None),
                     || None,
                     |left, right| reduce_candidate_with_noise(left, right, &noise),
                 );
@@ -207,16 +235,7 @@ fn find_best_insertion_pair(
                         .enumerate()
                         .filter(|(idx, job)| !locked.contains(*job) && filter_jobs_indices(*idx))
                         .fold(None, |best, (_, test_job)| {
-                            let candidate = evaluate_exchange_candidate_reusing_route(
-                                &new_insertion_ctx,
-                                seed_route,
-                                &seed_job,
-                                *test_route_idx,
-                                test_job,
-                                &mut removal,
-                                &leg_selection,
-                                &result_selector,
-                            );
+                            let candidate = evaluate(*test_route_idx, test_job, Some(&mut removal));
 
                             reduce_candidate_with_noise(best, candidate, &noise)
                         })
@@ -248,56 +267,29 @@ fn find_best_insertion_pair(
     None
 }
 
-// NOTE: every parameter is a distinct input of the exchange evaluation; bundling them would add an
-// indirection type purely to satisfy an arbitrary argument-count threshold.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_exchange_candidate(
-    insertion_ctx: &InsertionContext,
-    seed_route: &RouteContext,
-    seed_job: &Job,
-    test_route_idx: usize,
-    test_route: &RouteContext,
-    test_job: &Job,
-    leg_selection: &LegSelection,
-    result_selector: &dyn ResultSelector,
-) -> Option<ExchangeCandidate> {
-    // try to insert test job into seed tour
-    let seed_success = test_job_insertion(insertion_ctx, seed_route, test_job, leg_selection, result_selector)?;
-
-    // try to insert seed job into test route
-    let mut test_route = test_route.deep_copy();
-    // NOTE would be nice to add job to list of required
-    test_route.route_mut().tour.remove(test_job);
-    insertion_ctx.problem.goal.accept_route_state(&mut test_route);
-
-    let test_success = test_job_insertion(insertion_ctx, &test_route, seed_job, leg_selection, result_selector)?;
-
-    Some(ExchangeCandidate { seed_success, test_success, test_route_idx, test_route: Some(test_route) })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn evaluate_exchange_candidate_reusing_route(
-    insertion_ctx: &InsertionContext,
-    seed_route: &RouteContext,
-    seed_job: &Job,
-    test_route_idx: usize,
-    test_job: &Job,
-    removal: &mut RouteRemovalCursor,
-    leg_selection: &LegSelection,
-    result_selector: &dyn ResultSelector,
-) -> Option<ExchangeCandidate> {
-    let seed_success = test_job_insertion(insertion_ctx, seed_route, test_job, leg_selection, result_selector)?;
-    let test_route = removal.remove(&insertion_ctx.problem.goal, test_job)?;
-    let test_success = test_job_insertion(insertion_ctx, test_route, seed_job, leg_selection, result_selector)?;
-
-    Some(ExchangeCandidate { seed_success, test_success, test_route_idx, test_route: None })
+/// Price the activity that was actually served, not a possibly cheaper alternative place or window.
+fn original_insertion_cost(
+    ctx: &InsertionContext,
+    original: &RouteContext,
+    shortened: &RouteContext,
+    job: &Job,
+) -> Option<InsertionCost> {
+    let index = original.route().tour.index(job)?.checked_sub(1)?;
+    let target = original.route().tour.get(index + 1)?;
+    let tour = &shortened.route().tour;
+    let activity = ActivityContext { index, prev: tour.get(index)?, target, next: tour.get(index + 1) };
+    let goal = &ctx.problem.goal;
+    Some(
+        goal.estimate(&MoveContext::activity(&ctx.solution, shortened, &activity))
+            + goal.estimate(&MoveContext::route(&ctx.solution, shortened, job)),
+    )
 }
 
 fn materialize_insertion_pair(
     insertion_ctx: &InsertionContext,
     candidate: ExchangeCandidate,
 ) -> Option<InsertionSuccessPair> {
-    let ExchangeCandidate { seed_success, test_success, test_route_idx, test_route } = candidate;
+    let ExchangeCandidate { seed_success, test_success, test_route_idx, test_route, .. } = candidate;
     let test_route = match test_route {
         Some(test_route) => test_route,
         None => {
@@ -337,7 +329,7 @@ fn test_job_insertion(
 }
 
 fn get_insertion_cost_with_noise(candidate: &ExchangeCandidate, noise: &Noise) -> InsertionCost {
-    noise.generate_multi((&candidate.seed_success.cost + &candidate.test_success.cost).iter()).collect()
+    noise.generate_multi(candidate.cost.iter()).collect()
 }
 
 fn reduce_candidate_with_noise(

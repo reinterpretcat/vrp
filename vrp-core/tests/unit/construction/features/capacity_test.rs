@@ -146,6 +146,27 @@ fn can_evaluate_demand_on_activity_impl(
 }
 
 #[test]
+fn service_only_route_has_finite_features_even_with_zero_capacity() {
+    let fleet = FleetBuilder::default().add_driver(test_driver()).add_vehicle(create_test_vehicle(0)).build();
+    let route = RouteBuilder::default()
+        .with_vehicle(&fleet, "v1")
+        .add_activity(ActivityBuilder::with_location(1).build())
+        .build();
+    let mut route_ctx = RouteContextBuilder::default().with_route(route).build();
+    let feature = create_feature();
+    feature.state.unwrap().accept_route_state(&mut route_ctx);
+    assert_eq!(route_ctx.state().get_max_vehicle_load(), Some(&0.));
+
+    let ctx = TestInsertionContextBuilder::default().with_routes(vec![route_ctx]).build();
+    let features = crate::construction::heuristics::get_rosomaxa_solution_features(&ctx);
+    assert!(Vec::from(features).iter().all(|value| value.is_finite()));
+
+    let job = TestSingleBuilder::default().demand(create_simple_demand(1)).build_as_job_ref();
+    let move_ctx = MoveContext::route(&ctx.solution, &ctx.solution.routes[0], &job);
+    assert!(feature.constraint.unwrap().evaluate(&move_ctx).is_some());
+}
+
+#[test]
 fn can_match_static_insertion_with_recalculated_load() {
     let fleet = FleetBuilder::default().add_driver(test_driver()).add_vehicle(create_test_vehicle(10)).build();
     let solution_ctx = TestInsertionContextBuilder::default().build().solution;

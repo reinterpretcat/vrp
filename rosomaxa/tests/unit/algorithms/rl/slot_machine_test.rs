@@ -68,6 +68,18 @@ fn can_update_beta_posterior() {
 }
 
 #[test]
+fn caps_evidence_on_the_first_crossing_with_a_fractional_prior() {
+    let mut slot = SlotMachine::new(1.5, TestAction, MeanDistributionSampler);
+    for _ in 0..98 {
+        slot.update(&TestFeedback(false));
+    }
+    let params = slot.get_params();
+    assert_eq!(params.alpha + params.beta, MAX_EVIDENCE);
+    assert!((params.mean - 1.5 / 100.5).abs() < 1e-12);
+    assert_eq!(params.observations, 98);
+}
+
+#[test]
 fn can_limit_confidence_and_adapt_to_regime_change() {
     let mut slot = SlotMachine::new(1., TestAction, MeanDistributionSampler);
 

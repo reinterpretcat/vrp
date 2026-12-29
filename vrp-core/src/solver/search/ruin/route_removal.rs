@@ -59,7 +59,7 @@ impl Ruin for CloseRouteRemoval {
         }
 
         let random = insertion_ctx.environment.random.clone();
-        let route_groups = group_routes_by_proximity(&insertion_ctx);
+        let proximity = RouteProximity::new(&insertion_ctx);
 
         let stale_routes = insertion_ctx
             .solution
@@ -72,13 +72,13 @@ impl Ruin for CloseRouteRemoval {
         let route_index = if !stale_routes.is_empty() && random.is_head_not_tails() {
             stale_routes[random.uniform_int(0, (stale_routes.len() - 1) as i32) as usize]
         } else {
-            random.uniform_int(0, (route_groups.len() - 1) as i32) as usize
+            random.uniform_int(0, (insertion_ctx.solution.routes.len() - 1) as i32) as usize
         };
 
-        let routes = route_groups[route_index]
-            .iter()
-            .filter_map(|idx| insertion_ctx.solution.routes.get(*idx))
-            .map(|route_ctx| route_ctx.route().actor.clone())
+        let routes = proximity
+            .neighbors(route_index)
+            .into_iter()
+            .map(|idx| insertion_ctx.solution.routes[idx].route().actor.clone())
             .collect::<Vec<_>>();
 
         remove_routes_with_actors(&mut insertion_ctx.solution, &self.limits, random.as_ref(), routes.into_iter());
@@ -143,9 +143,12 @@ fn remove_routes_with_actors<Iter>(
     Iter: Iterator<Item = Arc<Actor>>,
 {
     let mut tracker = JobRemovalTracker::new(limits, random);
-    actors.for_each(|actor| {
+    for actor in actors {
+        if tracker.is_limit() {
+            break;
+        }
         if let Some(route_idx) = solution_ctx.routes.iter().position(|route_ctx| route_ctx.route().actor == actor) {
             tracker.try_remove_route(solution_ctx, route_idx, random);
         }
-    });
+    }
 }

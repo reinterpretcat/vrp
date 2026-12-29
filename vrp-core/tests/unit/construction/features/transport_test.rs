@@ -137,6 +137,23 @@ mod timing {
     }
 
     #[test]
+    fn open_leg_must_finish_service_within_the_shift() {
+        let (feature, route_ctx) = create_feature_and_route((0, 0, 0., 100.));
+        let solution = TestInsertionContextBuilder::default().build().solution;
+        let prev = route_ctx.route().tour.start().unwrap();
+        let constraint = feature.constraint.unwrap();
+        let evaluate = |duration| {
+            let target =
+                ActivityBuilder::with_location_tw_and_duration(10, TimeWindow::new(95., 95.), duration).build();
+            let ctx = ActivityContext { index: 0, prev, target: &target, next: None };
+            constraint.evaluate(&MoveContext::activity(&solution, &route_ctx, &ctx))
+        };
+
+        assert_eq!(evaluate(5.), None);
+        assert_eq!(evaluate(6.), ConstraintViolation::skip(VIOLATION_CODE));
+    }
+
+    #[test]
     fn can_update_activity_schedule() {
         let fleet = FleetBuilder::default()
             .add_driver(test_driver())

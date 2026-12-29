@@ -31,10 +31,23 @@ impl Termination for CustomTermination {
     }
 }
 
+struct Noop;
+
+impl HeuristicSearchOperator for Noop {
+    type Context = VectorContext;
+    type Objective = VectorObjective;
+    type Solution = VectorSolution;
+
+    fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
+        solution.deep_copy()
+    }
+}
+
 fn create_builder(
     context: VectorContext,
 ) -> EvolutionConfigBuilder<VectorContext, VectorObjective, VectorSolution, i32> {
-    let heuristic = DynamicSelective::new(vec![], context.environment());
+    let operators = vec![HeuristicSearchOperatorConfig::new(Arc::new(Noop), "noop", 1.)];
+    let heuristic = DynamicSelective::new(operators, context.environment());
 
     EvolutionConfigBuilder::default().with_heuristic(Box::new(heuristic)).with_context(context)
 }
@@ -58,20 +71,18 @@ fn can_use_custom_termination() {
 }
 
 #[test]
+fn rejects_empty_dynamic_portfolio() {
+    let result = EvolutionConfigBuilder::<VectorContext, VectorObjective, VectorSolution, i32>::default()
+        .with_context(create_default_heuristic_context())
+        .with_search_operators(vec![])
+        .build();
+    assert!(result.is_err());
+}
+
+#[test]
 fn can_configure_intensify_operators() {
-    struct Noop;
     struct CountingIntensify {
         count: Arc<AtomicUsize>,
-    }
-
-    impl HeuristicSearchOperator for Noop {
-        type Context = VectorContext;
-        type Objective = VectorObjective;
-        type Solution = VectorSolution;
-
-        fn search(&self, _: &Self::Context, solution: &Self::Solution) -> Self::Solution {
-            solution.deep_copy()
-        }
     }
 
     impl HeuristicIntensifyOperator for CountingIntensify {

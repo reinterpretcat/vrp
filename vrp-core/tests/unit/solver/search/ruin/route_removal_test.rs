@@ -1,12 +1,33 @@
-use super::{RandomRouteRemoval, Ruin};
+use super::{CloseRouteRemoval, RandomRouteRemoval, Ruin};
 use crate::construction::heuristics::InsertionContext;
 use crate::helpers::models::domain::*;
-use crate::helpers::solver::{create_default_refinement_ctx, generate_matrix_routes_with_defaults};
+use crate::helpers::solver::{create_default_refinement_ctx, generate_matrix_routes_with_defaults, promote_to_locked};
 use crate::helpers::utils::create_test_environment_with_random;
 use crate::helpers::utils::random::FakeRandom;
 use crate::models::{Lock, LockDetail, LockOrder, LockPosition, Problem};
 use crate::solver::search::{RemovalLimits, WorstRouteRemoval};
 use std::sync::Arc;
+
+#[test]
+fn close_route_removal_preserves_anchor_and_locked_jobs() {
+    let (problem, solution) = generate_matrix_routes_with_defaults(2, 4, false);
+    let random = FakeRandom::new(vec![0, 4, 2], vec![0.; 16]);
+    let ctx = InsertionContext::new_from_solution(
+        Arc::new(problem),
+        (solution, None),
+        create_test_environment_with_random(Arc::new(random)),
+    );
+    let ctx = promote_to_locked(ctx, &["c2"]);
+    let limits = RemovalLimits { removed_activities_range: 4..=4, affected_routes_range: 2..=2 };
+    let result = CloseRouteRemoval::new(limits).run(&create_default_refinement_ctx(ctx.problem.clone()), ctx);
+
+    assert_eq!(get_sorted_customer_ids_from_jobs(&result.solution.required), vec!["c3", "c4", "c5"]);
+    assert_eq!(get_customer_ids_from_routes_sorted(&result), vec![vec!["c0", "c1"], vec!["c2"], vec!["c6", "c7"]]);
+    let mut available = result.solution.registry.resources().available();
+    let freed = available.next().unwrap();
+    assert!(available.next().is_none());
+    assert!(result.solution.routes.iter().all(|route| route.route().actor != freed));
+}
 
 #[test]
 fn can_remove_whole_random_routes_from_context() {

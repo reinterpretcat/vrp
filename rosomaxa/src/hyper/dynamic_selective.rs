@@ -7,7 +7,7 @@ use crate::algorithms::rl::{BernoulliParams, BernoulliPosterior, SlotAction, Slo
 use crate::utils::{DefaultDistributionSampler, ParallelismPolicy, parallel_collect, random_argmax};
 use crate::{IMPROVEMENT_WINDOW, Timer};
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -128,6 +128,7 @@ where
 {
     /// Creates a new instance of `DynamicSelective` heuristic.
     pub fn new(search_operators: HeuristicSearchOperators<C, O, S>, environment: &Environment) -> Self {
+        assert!(!search_operators.is_empty(), "expected at least one dynamic search operator");
         Self {
             agent: SearchAgent::new(search_operators, environment),
             diversify_operators: Vec::new(),
@@ -311,11 +312,19 @@ where
         let avg_weight = if count > 0.0 && total_weight > f64::EPSILON { total_weight / count } else { 1.0 };
 
         let peer_groups = create_peer_groups(&search_operators);
+        let mut names = HashSet::new();
         let sampler = DefaultDistributionSampler::new(environment.random.clone());
         let (best_known, diverse) = search_operators
             .into_iter()
             .zip(peer_groups)
-            .map(|(config, peer_groups)| {
+            .map(|(mut config, peer_groups)| {
+                // Both the tracker and exported snapshots identify an operator by name within a bank.
+                if environment.is_experimental && !names.insert(config.name.clone()) {
+                    config.name = (2..)
+                        .map(|suffix| format!("{} #{suffix}", config.name))
+                        .find(|name| names.insert(name.clone()))
+                        .expect("unique operator label");
+                }
                 let prior = get_prior_alpha(config.initial_weight, avg_weight);
                 let progress = SlotMachine::new(prior, SearchAction { operator: config.operator }, sampler.clone());
                 let best_known =
@@ -385,7 +394,7 @@ where
             let peer_progress = get_peer_progress(slots, slot_idx);
             slot.sample(peer_progress)
         });
-        let slot_idx = random_argmax(samples, self.random.as_ref()).unwrap_or(0);
+        let slot_idx = random_argmax(samples, self.random.as_ref()).expect("non-empty search portfolio");
         let slot_machine = &slots[slot_idx].progress;
 
         slot_machine.play(SearchContext { heuristic_ctx, best_known, parent, slot_idx, solution })

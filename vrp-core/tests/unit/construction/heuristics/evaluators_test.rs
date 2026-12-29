@@ -205,12 +205,44 @@ mod route_cost_reuse {
 
 mod single {
     use super::*;
+
     use crate::construction::heuristics::evaluators::InsertionPosition;
     use crate::helpers::models::domain::test_random;
     use crate::helpers::models::solution::RouteBuilder;
     use crate::models::common::TimeInterval;
     use crate::models::problem::VehiclePlace;
     use crate::prelude::ViolationCode;
+
+    #[test]
+    fn can_try_later_window_on_open_route() {
+        let detail = VehicleDetail { end: None, ..test_vehicle_detail() };
+        let fleet = FleetBuilder::default()
+            .add_driver(test_driver_with_costs(empty_costs()))
+            .add_vehicle(TestVehicleBuilder::default().id("open").details(vec![detail]).build())
+            .build();
+        let route = RouteBuilder::default().with_vehicle(&fleet, "open").build();
+        let route_ctx = RouteContextBuilder::default().with_route(route).build();
+        let ctx = create_test_insertion_ctx();
+        let job = TestSingleBuilder::default()
+            .location(Some(10))
+            .duration(1.)
+            .times(vec![TimeWindow::new(0., 5.), TimeWindow::new(10., 10.)])
+            .build_as_job_ref();
+        let eval_ctx = EvaluationContext {
+            goal: &ctx.problem.goal,
+            job: &job,
+            leg_selection: &LegSelection::Exhaustive,
+            result_selector: &BestResultSelector::default(),
+        };
+        let result = eval_job_insertion_in_route(
+            &ctx,
+            &eval_ctx,
+            &route_ctx,
+            InsertionPosition::Any,
+            InsertionResult::make_failure(),
+        );
+        assert_eq!(result.as_success().unwrap().activities[0].0.place.time, TimeWindow::new(10., 10.));
+    }
 
     parameterized_test! {can_insert_job_with_location_into_empty_tour, (job, position, has_result), {
         can_insert_job_with_location_into_empty_tour_impl(job, position, has_result);

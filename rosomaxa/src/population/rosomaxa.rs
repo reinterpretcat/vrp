@@ -883,6 +883,10 @@ where
         self.population.add(input);
     }
 
+    fn add_batch(&mut self, inputs: Vec<Self::Item>) {
+        self.population.add_all(inputs);
+    }
+
     fn iter(&self) -> Box<dyn Iterator<Item = &'_ Self::Item> + '_> {
         Box::new(self.population.ranked())
     }

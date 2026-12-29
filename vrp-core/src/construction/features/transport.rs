@@ -189,36 +189,40 @@ impl TransportConstraint {
         let departure = prev.schedule.departure;
 
         if actor.detail.time.end < prev.place.time.start
-            || actor.detail.time.end < target.place.time.start
             || next.is_some_and(|next| actor.detail.time.end < next.place.time.start)
         {
             return ConstraintViolation::fail(self.time_window_code);
         }
 
-        let (next_act_location, latest_arr_time_at_next) = if let Some(next) = next {
-            let latest_arrival =
-                route_ctx.state().get_schedule_at(activity_ctx.index + 1).map(|state| state.latest_arrival);
-            (next.place.location, latest_arrival.unwrap_or(next.place.time.end))
-        } else {
-            // open vrp
-            (target.place.location, target.place.time.end.min(actor.detail.time.end))
+        // A different place or time window of this job may still fit the shift.
+        if actor.detail.time.end < target.place.time.start {
+            return ConstraintViolation::skip(self.time_window_code);
+        }
+
+        let arrival_at = |location| {
+            departure + self.transport.duration(route, prev.place.location, location, TravelTime::Departure(departure))
         };
 
-        // A non-stale route already has the arrival on its existing prev -> next leg. Reuse it
-        // instead of repeating a potentially expensive transport lookup for every insertion candidate.
-        let arr_time_at_next = match (route_ctx.is_stale(), next) {
-            (false, Some(next)) => next.schedule.arrival,
-            _ => {
-                departure
-                    + self.transport.duration(
-                        route,
-                        prev.place.location,
-                        next_act_location,
-                        TravelTime::Departure(departure),
-                    )
+        let Some(next) = next else {
+            // On an open route the window limits the start of service, the shift limits its completion.
+            let arrival = arrival_at(target.place.location);
+            if arrival > target.place.time.end {
+                return ConstraintViolation::skip(self.time_window_code);
             }
+            return match self.activity.estimate_departure(route, target, arrival) {
+                ControlFlow::Continue(end) if end <= actor.detail.time.end => ConstraintViolation::success(),
+                _ => ConstraintViolation::skip(self.time_window_code),
+            };
         };
 
+        let next_act_location = next.place.location;
+        let latest_arr_time_at_next = route_ctx
+            .state()
+            .get_schedule_at(activity_ctx.index + 1)
+            .map_or(next.place.time.end, |state| state.latest_arrival);
+
+        // A non-stale route already has the arrival on its existing prev -> next leg.
+        let arr_time_at_next = if route_ctx.is_stale() { arrival_at(next_act_location) } else { next.schedule.arrival };
         if arr_time_at_next > latest_arr_time_at_next {
             return ConstraintViolation::fail(self.time_window_code);
         }
@@ -226,13 +230,7 @@ impl TransportConstraint {
             return ConstraintViolation::skip(self.time_window_code);
         }
 
-        let arr_time_at_target = departure
-            + self.transport.duration(
-                route,
-                prev.place.location,
-                target.place.location,
-                TravelTime::Departure(departure),
-            );
+        let arr_time_at_target = arrival_at(target.place.location);
 
         // Neither service nor travel can recover an arrival beyond these upper bounds.
         if arr_time_at_target > target.place.time.end || arr_time_at_target > latest_arr_time_at_next {
@@ -256,10 +254,6 @@ impl TransportConstraint {
 
         if arr_time_at_target > latest_arr_time_at_target {
             return ConstraintViolation::skip(self.time_window_code);
-        }
-
-        if next.is_none() {
-            return ConstraintViolation::success();
         }
 
         let ControlFlow::Continue(end_time_at_target) =

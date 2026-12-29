@@ -816,9 +816,7 @@ fn apply_sequence_move(insertion_ctx: &InsertionContext, sequence_move: Sequence
     }
 
     candidate.solution.remove_empty_routes();
-    candidate.problem.goal.accept_solution_state(&mut candidate.solution);
-
-    Some(candidate)
+    super::finish_local_move(candidate)
 }
 
 fn remove_jobs_from_solution(insertion_ctx: &mut InsertionContext, route_idx: usize, jobs: &[Job]) -> Option<()> {

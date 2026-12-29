@@ -7,8 +7,7 @@ use crate::construction::heuristics::{InsertionContext, InsertionResult};
 use crate::models::problem::Job;
 use crate::solver::RefinementContext;
 use crate::solver::search::{ConfigurableRecreate, Recreate};
-use rosomaxa::utils::{CollectGroupBy, Random};
-use std::collections::HashSet;
+use rosomaxa::utils::{ParallelismPolicy, Random, parallel_collect};
 use std::sync::Arc;
 
 /// A recreate strategy which computes the difference in cost of inserting customer in its
@@ -67,67 +66,65 @@ impl InsertionEvaluator for RegretInsertionEvaluator {
         let regret_rank = insertion_ctx.environment.random.uniform_int(self.min as i32, self.max as i32) as usize;
 
         // NOTE no need to proceed with regret, fallback to more performant reducer
-        if regret_rank == 1 || jobs.len() == 1 || routes.is_empty() || insertion_ctx.solution.routes.len() < 2 {
+        if regret_rank == 1 || jobs.len() <= 1 || routes.len() < regret_rank || insertion_ctx.solution.routes.len() < 2
+        {
             return self.fallback_evaluator.evaluate_all(insertion_ctx, jobs, routes, leg_selection, result_selector);
         }
 
-        let mut results = self
-            .fallback_evaluator
-            .evaluate_and_collect_all(insertion_ctx, jobs, routes, leg_selection, result_selector)
-            .into_iter()
-            .filter_map(|result| match result {
-                InsertionResult::Success(success) => Some(success),
-                _ => None,
-            })
-            .collect_group_by_key::<Job, InsertionSuccess, _>(|success| success.job.clone())
-            .into_values()
-            .filter_map(|successes| {
-                if successes.len() < regret_rank {
-                    return None;
+        // Each job needs its own alternatives, including routes where another job is cheaper.
+        let regrets = parallel_collect(jobs, ParallelismPolicy::Default, |job| {
+            let eval_ctx = EvaluationContext { goal: &insertion_ctx.problem.goal, job, leg_selection, result_selector };
+            let successes = routes.iter().filter_map(|route| {
+                match eval_job_insertion_in_route(
+                    insertion_ctx,
+                    &eval_ctx,
+                    route,
+                    InsertionPosition::Any,
+                    InsertionResult::make_failure(),
+                ) {
+                    InsertionResult::Success(success) => Some(success),
+                    InsertionResult::Failure(_) => None,
                 }
+            });
 
-                get_regret(successes, regret_rank, insertion_ctx.solution.routes.len())
+            get_regret(successes, regret_rank)
+        });
+
+        regrets
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.0.cmp(&b.0))
+            .map(|(_, best)| InsertionResult::Success(best))
+            .unwrap_or_else(|| {
+                self.fallback_evaluator.evaluate_all(insertion_ctx, jobs, routes, leg_selection, result_selector)
             })
-            .collect::<Vec<_>>();
-
-        if !results.is_empty() {
-            results.sort_by(|a, b| b.0.cmp(&a.0));
-
-            let (_, best_success) = results.swap_remove(0);
-
-            InsertionResult::Success(best_success)
-        } else {
-            self.fallback_evaluator.evaluate_all(insertion_ctx, jobs, routes, leg_selection, result_selector)
-        }
     }
 }
 
+/// Keeps only the cheapest insertion per actor among the first k alternatives.
 fn get_regret(
-    mut successes: Vec<InsertionSuccess>,
-    regret_rank: usize,
-    route_count: usize,
+    successes: impl IntoIterator<Item = InsertionSuccess>,
+    rank: usize,
 ) -> Option<(InsertionCost, InsertionSuccess)> {
-    debug_assert!(regret_rank > 1);
+    let mut best = Vec::<InsertionSuccess>::with_capacity(rank);
+    for success in successes {
+        if best.len() == rank && success.cost >= best[rank - 1].cost {
+            continue;
+        }
 
-    successes.sort_by(|a, b| a.cost.cmp(&b.cost));
-
-    let (_, mut route_results) = successes.into_iter().fold(
-        (HashSet::with_capacity(route_count), Vec::default()),
-        |(mut actors, mut results), result| {
-            if actors.insert(result.actor.clone()) {
-                results.push(result);
+        if let Some(idx) = best.iter().position(|other| other.actor == success.actor) {
+            if best[idx].cost <= success.cost {
+                continue;
             }
+            best.remove(idx);
+        } else if best.len() == rank {
+            best.pop();
+        }
 
-            (actors, results)
-        },
-    );
-
-    if regret_rank <= route_results.len() {
-        let kth = route_results.swap_remove(regret_rank - 1);
-        let best = route_results.swap_remove(0);
-
-        Some((kth.cost - &best.cost, best))
-    } else {
-        None
+        let idx = best.partition_point(|other| other.cost <= success.cost);
+        best.insert(idx, success);
     }
+
+    let regret = &best.get(rank - 1)?.cost - &best[0].cost;
+    Some((regret, best.swap_remove(0)))
 }

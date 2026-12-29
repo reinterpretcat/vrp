@@ -5,7 +5,7 @@ use vrp_core::algorithms::clustering::kmedoids::create_hierarchical_kmedoids;
 use vrp_core::construction::clustering::vicinity::ClusterInfoDimension;
 use vrp_core::construction::enablers::FeatureCombinator;
 use vrp_core::construction::features::*;
-use vrp_core::models::common::{Demand, LoadOps, MultiDimLoad, SingleDimLoad};
+use vrp_core::models::common::{Demand, Load, LoadOps, MultiDimLoad, SingleDimLoad};
 use vrp_core::models::problem::{Actor, Single, TransportCost};
 use vrp_core::models::solution::Route;
 use vrp_core::models::{Feature, FeatureObjective, GoalBuilder, GoalContext, GoalContextBuilder};
@@ -169,26 +169,13 @@ fn get_objective_feature_layer(
         Objective::MinimizeArrivalTime => create_minimize_arrival_time_feature("min_arrival_time"),
         Objective::BalanceMaxLoad => {
             if props.has_multi_dimen_capacity {
-                create_max_load_balanced_feature::<MultiDimLoad>(
-                    "max_load_balance",
-                    |loaded, capacity| {
-                        let mut max_ratio = Float::default();
-
-                        for (idx, value) in capacity.load.iter().enumerate() {
-                            let ratio = loaded.load[idx] as Float / *value as Float;
-                            max_ratio = max_ratio.max(ratio);
-                        }
-
-                        max_ratio
-                    },
-                    |vehicle| vehicle.dimens.get_vehicle_capacity().expect("vehicle has no capacity defined"),
-                )
+                create_max_load_balanced_feature::<MultiDimLoad>("max_load_balance", Load::ratio, |vehicle| {
+                    vehicle.dimens.get_vehicle_capacity().expect("vehicle has no capacity defined")
+                })
             } else {
-                create_max_load_balanced_feature::<SingleDimLoad>(
-                    "max_load_balance",
-                    |loaded, capacity| loaded.value as Float / capacity.value as Float,
-                    |vehicle| vehicle.dimens.get_vehicle_capacity().expect("vehicle has no capacity defined"),
-                )
+                create_max_load_balanced_feature::<SingleDimLoad>("max_load_balance", Load::ratio, |vehicle| {
+                    vehicle.dimens.get_vehicle_capacity().expect("vehicle has no capacity defined")
+                })
             }
         }
         Objective::BalanceActivities => create_activity_balanced_feature("activity_balance"),

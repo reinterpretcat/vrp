@@ -291,7 +291,11 @@ where
             data.iter().for_each(|i| self.min_max_weights.update(i.weights()));
             self.nodes.values().for_each(|node| self.min_max_weights.update(node.weights.as_slice()));
 
-            self.train_on_data(context, data, allow_growth);
+            if allow_growth {
+                self.train_on_data(context, data, true);
+            } else {
+                self.replay(context, data);
+            }
 
             self.nodes.iter_mut().for_each(|(_, node)| {
                 node.error = 0.;
@@ -299,22 +303,33 @@ where
         });
     }
 
-    /// Trains network on inputs.
-    fn train_batch(&mut self, context: &C, nodes_data: Vec<(Coordinate, Float, I)>, is_new_input: bool) {
-        nodes_data.into_iter().for_each(|(bmu_coord, error, input)| {
-            self.update(context, &bmu_coord, &input, error, is_new_input);
-            self.nodes.get_mut(&bmu_coord).unwrap().storage.add(input);
-        });
+    /// Learn in shuffled order, but let each empty node select its survivors from the whole group.
+    /// Otherwise an input discarded later can already have displaced a distinct alternative.
+    fn replay(&mut self, context: &C, data: Vec<I>) {
+        let mut groups = CoordinateHashMap::<Vec<I>>::default();
+        for (coord, error, input) in self.assign(data) {
+            self.update(context, &coord, &input, error, false);
+            groups.entry(coord).or_default().push(input);
+        }
+        for (coord, inputs) in groups {
+            self.nodes.get_mut(&coord).unwrap().storage.add_batch(inputs);
+        }
     }
 
     /// Trains network on given input data.
     pub(super) fn train_on_data(&mut self, context: &C, data: Vec<I>, is_new_input: bool) {
-        let nodes_data = parallel_collect(data, ParallelismPolicy::Default, |input| {
+        for (coord, error, input) in self.assign(data) {
+            self.update(context, &coord, &input, error, is_new_input);
+            self.nodes.get_mut(&coord).unwrap().storage.add(input);
+        }
+    }
+
+    /// Find all best matching units before changing any weights.
+    fn assign(&self, data: Vec<I>) -> Vec<(Coordinate, Float, I)> {
+        parallel_collect(data, ParallelismPolicy::Default, |input| {
             let (bmu, error) = self.find_bmu(&input);
             (bmu.coordinate, error, input)
-        });
-
-        self.train_batch(context, nodes_data, is_new_input);
+        })
     }
 
     /// Finds the best matching unit within the map for the given input.

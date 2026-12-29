@@ -545,6 +545,39 @@ mod auxiliary {
     use super::*;
 
     #[test]
+    fn smoothing_keeps_the_best_and_a_distinct_alternative_in_any_replay_order() {
+        let context = VectorRosomaxaContext;
+        let environment = Arc::new(Environment::default());
+        for node_size in [1, 2] {
+            let config = RosomaxaConfig { node_size, ..RosomaxaConfig::new_with_defaults(4) };
+            for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let initial = (1..=3).map(|i| VectorSolution::new(vec![], i as Float, vec![i as Float])).collect();
+                let mut network = RosomaxaType::create_network(
+                    &context,
+                    create_example_objective(),
+                    environment.clone(),
+                    &config,
+                    initial,
+                )
+                .unwrap();
+                // Replay all inputs into one distant BMU. B resembles both A and C, but A and C
+                // are different enough to keep together. Control the order after shuffling.
+                let next = std::cell::Cell::new(0);
+                network.smooth(&context, 1, |solution| {
+                    let idx = order[next.get()];
+                    next.set(next.get() + 1);
+                    solution.fitness = idx as Float;
+                    solution.weights = vec![100. + 7. * idx as Float];
+                });
+                assert_eq!(next.get(), 3);
+                let actual =
+                    network.iter_nodes().flat_map(|node| node.storage.iter().map(|s| s.fitness)).collect::<Vec<_>>();
+                assert_eq!(actual, &[0., 2.][..node_size], "order {order:?}");
+            }
+        }
+    }
+
+    #[test]
     fn can_create_dedup_fn() {
         let objective = create_example_objective();
         let dedup_fn = create_dedup_fn::<VectorRosomaxaContext, _, _>(0.1);

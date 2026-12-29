@@ -165,7 +165,8 @@ impl Load for SingleDimLoad {
     }
 
     fn ratio(&self, other: &Self) -> Float {
-        self.value as Float / other.value as Float
+        // A vehicle used only for services can have zero capacity and zero demand.
+        if self.value == 0 { 0. } else { self.value as Float / other.value as Float }
     }
 }
 

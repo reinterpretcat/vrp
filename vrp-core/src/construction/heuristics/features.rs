@@ -211,71 +211,79 @@ pub(crate) fn get_rosomaxa_solution_features(insertion_ctx: &InsertionContext) -
 /// Estimates distances between all routes by sampling locations from routes and measuring
 /// average distance between them.
 pub fn group_routes_by_proximity(insertion_ctx: &InsertionContext) -> Vec<Vec<usize>> {
-    const LOCATION_SAMPLE_SIZE: usize = 4;
+    let proximity = RouteProximity::new(insertion_ctx);
+    parallel_collect(0..proximity.samples.len(), ParallelismPolicy::Default, |idx| proximity.neighbors(idx))
+}
 
-    let routes = &insertion_ctx.solution.routes;
-    let transport = insertion_ctx.problem.transport.as_ref();
-    let random = &insertion_ctx.environment.random;
+const LOCATION_SAMPLE_SIZE: usize = 4;
 
-    // get routes with sampled locations and index them
-    let indexed_route_clusters = routes
-        .iter()
-        .map(|route_ctx| {
-            SelectionSamplingIterator::new(
-                route_ctx.route().tour.all_activities(),
-                LOCATION_SAMPLE_SIZE,
-                random.clone(),
-            )
-            .map(|activity| activity.place.location)
-            .collect::<TinyVec<[Location; LOCATION_SAMPLE_SIZE]>>()
-        })
-        .enumerate()
-        .collect::<Vec<_>>();
+/// Samples each route once, so callers can rank neighbors for one anchor or for the whole solution.
+pub(crate) struct RouteProximity<'a> {
+    ctx: &'a InsertionContext,
+    samples: Vec<TinyVec<[Location; LOCATION_SAMPLE_SIZE]>>,
+}
 
-    parallel_collect(&indexed_route_clusters, ParallelismPolicy::Default, |(outer_idx, outer_clusters)| {
-        let mut route_distances = Vec::with_capacity(indexed_route_clusters.len().saturating_sub(1));
+impl<'a> RouteProximity<'a> {
+    pub(crate) fn new(ctx: &'a InsertionContext) -> Self {
+        let samples = ctx
+            .solution
+            .routes
+            .iter()
+            .map(|route| {
+                SelectionSamplingIterator::new(
+                    route.route().tour.all_activities(),
+                    LOCATION_SAMPLE_SIZE,
+                    ctx.environment.random.clone(),
+                )
+                .map(|activity| activity.place.location)
+                .collect()
+            })
+            .collect();
 
-        indexed_route_clusters.iter().for_each(|(inner_idx, inner_clusters)| {
-            if *outer_idx != *inner_idx {
-                let inner_profile = &routes[*inner_idx].route().actor.vehicle.profile;
-                let outer_profile = &routes[*outer_idx].route().actor.vehicle.profile;
+        Self { ctx, samples }
+    }
 
-                // get a sum of distances between all pairs of sampled locations
-                let pair_distance = outer_clusters
-                    .iter()
-                    .flat_map(|outer| inner_clusters.iter().map(move |inner| (inner, outer)))
-                    .map(|(&o, &i)| {
-                        // NOTE use outer and inner route profiles to estimate distance
-                        let inner_distance = transport.distance_approx(inner_profile, o, i).max(0.);
-                        let outer_distance = if inner_profile.index == outer_profile.index {
-                            inner_distance
-                        } else {
-                            transport.distance_approx(outer_profile, o, i).max(0.)
-                        };
+    /// Returns other route indices ordered by their estimated distance to the anchor.
+    pub(crate) fn neighbors(&self, anchor: usize) -> Vec<usize> {
+        let routes = &self.ctx.solution.routes;
+        let transport = &self.ctx.problem.transport;
+        let anchor_profile = &routes[anchor].route().actor.vehicle.profile;
+        let targets = &self.samples[anchor];
+        let mut distances = Vec::with_capacity(self.samples.len() - 1);
 
-                        inner_distance + outer_distance
-                    })
-                    .sum::<Distance>()
-                    / 2.;
-
-                let total_pairs = outer_clusters.len() * inner_clusters.len();
-                let distance = if total_pairs == 0 {
-                    None
-                } else {
-                    // get average distance between clusters
-                    Some(pair_distance / total_pairs as Float)
-                };
-
-                route_distances.push((*inner_idx, distance));
+        for (idx, sources) in self.samples.iter().enumerate() {
+            if idx == anchor {
+                continue;
             }
-        });
 
-        route_distances.sort_unstable_by(|(_, a_distance), (_, b_distance)| match (a_distance, b_distance) {
-            (Some(a_distance), Some(b_distance)) => a_distance.total_cmp(b_distance),
+            let profile = &routes[idx].route().actor.vehicle.profile;
+            let pairs = targets.len() * sources.len();
+            // The matrix can be asymmetric. Measure travel towards the anchor with both profiles.
+            let distance = (pairs > 0).then(|| {
+                let total = targets
+                    .iter()
+                    .flat_map(|&to| sources.iter().map(move |&from| (from, to)))
+                    .map(|(from, to)| {
+                        let distance = transport.distance_approx(profile, from, to).max(0.);
+                        let other = if profile.index == anchor_profile.index {
+                            distance
+                        } else {
+                            transport.distance_approx(anchor_profile, from, to).max(0.)
+                        };
+                        distance + other
+                    })
+                    .sum::<Distance>();
+                total / 2. / pairs as Float
+            });
+            distances.push((idx, distance));
+        }
+
+        distances.sort_unstable_by(|(_, a), (_, b)| match (a, b) {
+            (Some(a), Some(b)) => a.total_cmp(b),
             (Some(_), None) => Ordering::Less,
-            _ => Ordering::Greater,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
         });
-
-        route_distances.into_iter().map(|(index, _)| index).collect()
-    })
+        distances.into_iter().map(|(index, _)| index).collect()
+    }
 }

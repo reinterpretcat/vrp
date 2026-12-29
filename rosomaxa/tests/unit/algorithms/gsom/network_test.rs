@@ -59,6 +59,33 @@ fn create_uniform_network(has_initial_error: bool) -> NetworkType {
 }
 
 #[test]
+fn replay_preserves_training_order_and_node_statistics() {
+    let create = || {
+        let mut network = create_uniform_network(false);
+        network.nodes.clear();
+        for i in 0..4 {
+            network.insert(&(), Coordinate(i, 0), &[i as Float, 1., 1.]);
+        }
+        network.refresh_normalization();
+        network
+    };
+    let data = [1.1, 2.8, 1.3, 0.1, 0.8].map(|x| Data::new(x, 1., 1.));
+    let mut sequential = create();
+    let mut grouped = create();
+    sequential.train_on_data(&(), data.to_vec(), false);
+    grouped.replay(&(), data.to_vec());
+
+    for (coord, node) in sequential.iter() {
+        let actual = grouped.find(coord).unwrap();
+        assert_eq!(actual.weights, node.weights);
+        assert_eq!(actual.error, node.error);
+        assert_eq!(actual.total_hits, node.total_hits);
+        let values = |node: &Node<Data, DataStorage>| node.storage.iter().map(|d| d.values[0]).collect::<Vec<_>>();
+        assert_eq!(values(actual), values(node));
+    }
+}
+
+#[test]
 fn can_calculate_squared_distance() {
     let mut min_max = MinMaxWeights::new(2);
     min_max.update(&[0., 0.]);

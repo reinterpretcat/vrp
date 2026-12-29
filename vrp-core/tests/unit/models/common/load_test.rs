@@ -6,6 +6,13 @@ mod single {
     }
 
     #[test]
+    fn zero_capacity_has_zero_utilization_without_demand() {
+        assert_eq!(from_value(0).ratio(&from_value(0)), 0.);
+        assert_eq!(from_value(5).ratio(&from_value(10)), 0.5);
+        assert!(!from_value(0).can_fit(&from_value(1)));
+    }
+
+    #[test]
     fn can_sum_dimens() {
         assert_eq!(from_value(1) + from_value(2), from_value(3));
         assert_eq!(from_value(1) + from_value(0), from_value(1));

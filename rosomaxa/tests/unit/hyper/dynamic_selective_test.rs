@@ -354,6 +354,32 @@ fn can_display_heuristic_info() {
 }
 
 #[test]
+fn duplicate_operator_names_do_not_pool_slot_observations() {
+    let ops = (0..2).map(|_| HeuristicSearchOperatorConfig::new(Arc::new(Noop), "same", 1.)).collect();
+    let mut agent = SearchAgent::new(ops, &Environment { is_experimental: true, ..Environment::default() });
+    agent.update(
+        1,
+        &SearchFeedback {
+            sample: SearchSample {
+                duration: 7,
+                parent: SearchState::Diverse,
+                is_parent_improvement: true,
+                is_new_best: true,
+            },
+            slot_idx: 0,
+            solution: None,
+        },
+    );
+    let rows = agent
+        .get_params()
+        .into_iter()
+        .filter(|s| s.state == SearchState::Diverse)
+        .map(|s| (s.calls, s.parent_improvements, s.incumbent_improvements, s.duration))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, vec![(1, 1, 1, 7), (0, 0, 0, 0)]);
+}
+
+#[test]
 fn can_track_exact_state_specific_summary() {
     let mut tracker = HeuristicTracker::new(true);
     tracker.observe_sample(

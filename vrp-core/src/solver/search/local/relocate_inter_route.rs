@@ -243,7 +243,5 @@ fn relocate_job(insertion_ctx: &InsertionContext, relocation: Relocation) -> Opt
 
     apply_insertion_success(&mut candidate, success);
     candidate.solution.remove_empty_routes();
-    candidate.problem.goal.accept_solution_state(&mut candidate.solution);
-
-    Some(candidate)
+    super::finish_local_move(candidate)
 }

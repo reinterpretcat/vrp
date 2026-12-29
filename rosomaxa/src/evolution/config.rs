@@ -356,6 +356,7 @@ where
                         _ => Box::new(
                             DynamicSelective::new(
                                 self.search_operators
+                                    .filter(|operators| !operators.is_empty())
                                     .ok_or_else(|| "missing search operators or heuristic".to_string())?,
                                 context.environment(),
                             )
